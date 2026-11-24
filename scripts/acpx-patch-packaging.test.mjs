@@ -613,6 +613,9 @@ test("server package staging applies every bundled runtime patch and preserves t
   mkdirSync(join(fixtureSourceRoot, "packages/paperclip-runner/src/drivers/acpx"), { recursive: true });
   writeFileSync(join(fixtureSourceRoot, "package.json"), JSON.stringify(rootPackage));
   writeFileSync(join(fixtureSourceRoot, "packages/paperclip-runner/acpx-profiles.json"), JSON.stringify(profileData));
+  // The fork's install fix resolves workspace versions from this manifest (LOC-592).
+  mkdirSync(join(fixtureSourceRoot, "scripts"));
+  writeFileSync(join(fixtureSourceRoot, "scripts", "release-package-manifest.json"), "[]");
   mkdirSync(join(fixtureSourceRoot, "patches"));
   for (const patchPath of Object.values(rootPackage.pnpm.patchedDependencies)) {
     writeFileSync(join(fixtureSourceRoot, patchPath), readFileSync(new URL(`../${patchPath}`, import.meta.url)));
@@ -760,4 +763,20 @@ test("npm builds use corepack instead of requiring a global pnpm", () => {
   assert.doesNotMatch(buildNpmScript, /^\s*pnpm -r typecheck/m);
 });
 
+test("buildWorkspaceVersionResolver throws when release-package-manifest.json is absent", (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "paperclip-missing-release-manifest-"));
+  const sourceDir = join(tempDir, "source");
+  const destinationDir = join(tempDir, "destination");
+  mkdirSync(sourceDir, { recursive: true });
+  writeFileSync(
+    join(sourceDir, "package.json"),
+    JSON.stringify({ name: "@paperclipai/example", version: "1.0.0", bundleDependencies: ["acpx"] }),
+  );
+  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
 
+  // sourceRoot has no scripts/release-package-manifest.json — must throw
+  assert.throws(
+    () => prepareBundledPackage(sourceDir, destinationDir, { sourceRoot: tempDir }),
+    /Failed to read release-package-manifest\.json/,
+  );
+});

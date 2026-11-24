@@ -174,6 +174,8 @@ describe("buildAgentUpdatePatch", () => {
     const agent = makeAgent();
     // runtimeConfig already has heartbeat from makeAgent(); runtimeConfig also carries
     // an aiConnection entry that LOC-646 writes via overlay.runtime.runtimeConfig.
+    // AgentConfigForm writes that overlay as the whole runtimeConfig (it spreads
+    // the persisted config), so the overlay is authoritative and can drop keys.
     (agent.runtimeConfig as Record<string, unknown>).aiConnection = { provider: "openrouter" };
 
     const patch = buildAgentUpdatePatch(
@@ -181,7 +183,7 @@ describe("buildAgentUpdatePatch", () => {
       makeOverlay({
         heartbeat: { intervalSec: 60 },
         runtime: {
-          runtimeConfig: { aiConnection: { provider: "opencode_local" } },
+          runtimeConfig: { ...agent.runtimeConfig, aiConnection: { provider: "opencode_local" } },
         },
       }),
     );

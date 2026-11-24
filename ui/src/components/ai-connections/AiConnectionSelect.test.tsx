@@ -28,13 +28,16 @@ async function openConnections(props: Partial<ComponentProps<typeof AiConnection
   return [...document.querySelectorAll<HTMLElement>('[role="option"]')];
 }
 
-it("filters OpenRouter accounts against the chosen OpenCode model", async () => {
+// Fork divergence (LOC-657): opencode_local and vllm_fleet route gateway models
+// through PAPERCLIP_OPENCODE_PROVIDERS and bill through the OpenRouter
+// connection, so a non-"openrouter/" model keeps its OpenRouter accounts.
+// Upstream filters them out; see isAiConnectionCompatible in shared.
+it("keeps OpenRouter accounts for an OpenCode gateway model", async () => {
   const options = await openConnections({ model: "zai/glm-5", connections: [{
     id: "router", grantId: "grant", companyId: "company", provider: "openrouter", method: "api_key",
     name: "Router account", ownership: "shared", status: "connected",
   }] });
-  expect(options.some(option => option.textContent?.includes("Router account"))).toBe(false);
-  expect(options.some(option => option.textContent?.includes("Responsible user"))).toBe(false);
+  expect(options.some(option => option.textContent?.includes("Router account"))).toBe(true);
 });
 
 it("disables the old subscription after switching harnesses", async () => {
