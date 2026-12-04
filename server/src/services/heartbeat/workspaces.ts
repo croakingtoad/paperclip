@@ -3440,6 +3440,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
           resolveGitAuth: createGitRemoteAuthProvider(db, agent.companyId, {
             issueId: input.issueId, heartbeatRunId: input.runId, agentId: agent.id,
             responsibleUserId: input.responsibleUserId,
+            purpose: "workspace_prepare",
           }),
         });
         return original.cwd;
@@ -3482,6 +3483,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
         readNonEmptyString(context.responsibleUserId) ??
         readNonEmptyString(context.responsible_user_id),
       agentId: agent.id,
+      purpose: "workspace_prepare",
     });
     const contextProjectId = readNonEmptyString(context.projectId);
     const contextProjectWorkspaceId = readNonEmptyString(
@@ -3794,6 +3796,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       heartbeatRunId: readNonEmptyString(context.executionIdentityRunId),
       responsibleUserId,
       agentId: agent.id,
+      purpose: "workspace_prepare",
     });
     const { additionalWorkspaces, warnings, failures } =
       await resolveAdditionalRunWorkspaces(issueId, anchor.projectId, {

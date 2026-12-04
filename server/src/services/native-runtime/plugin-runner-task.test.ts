@@ -59,21 +59,16 @@ describe("plugin native Runner ownership", () => {
 
   it("publishes current trusted recovery authority through warm owner rebind", () => {
     const { task } = provider();
-    const input = { taskId: "task", task, projectIds: [], harness: "codex", authorityRunId: "first-owner", codexSourceRecoveryVersion: 1 as const, adoptIdentity: requirements.identity };
+    const input = { taskId: "task", task, projectIds: [], harness: "codex", authorityRunId: "first-owner", adoptIdentity: requirements.identity };
     const owner = createPluginRunnerTaskOwner(input);
     expect(owner.driver.authorityRunId).toBe("first-owner");
-    expect(owner.driver.codexSourceRecoveryVersion).toBe(1);
-    owner.rebind({ ...input, authorityRunId: "next-owner", codexSourceRecoveryVersion: undefined });
+    owner.rebind({ ...input, authorityRunId: "next-owner" });
     expect(owner.driver.authorityRunId).toBe("next-owner");
-    expect(owner.driver.codexSourceRecoveryVersion).toBeUndefined();
   });
-  it.each(["capability", "source", "identity", "account", "provider", "adoption"])("refuses an unqualified predecessor preparation: %s", async mode => {
+  it.each(["codex", "claude"])("refuses to prepare a predecessor's %s launch", async harness => {
     const { task } = provider();
-    const owner = createPluginRunnerTaskOwner({ taskId: "task", task, projectIds: [], harness: mode === "provider" ? "claude" : "codex",
-      authorityRunId: "next", codexSourceRecoveryVersion: mode === "capability" ? undefined : 1,
-      resumeFrom: mode === "source" ? undefined : "source-task", priorIdentity: mode === "identity" ? undefined : requirements.identity,
-      accountIdentity: mode === "account" ? undefined : "selected-account", ...(mode === "adoption" ? { adoptIdentity: requirements.identity } : {}),
-    });
+    const owner = createPluginRunnerTaskOwner({ taskId: "task", task, projectIds: [], harness, authorityRunId: "next",
+      resumeFrom: "source-task", priorIdentity: requirements.identity, accountIdentity: "selected-account" });
     await expect(prepare(owner)).rejects.toThrow("source reconciliation unavailable");
     expect(task).not.toHaveBeenCalled();
   });
@@ -88,7 +83,7 @@ describe("plugin native Runner ownership", () => {
       expect(task.mock.calls.map(([operation]) => operation.kind)).toEqual(["check_project_auth"]);
     } finally { context.finish(); }
   });
-  it.each(["same-run", "suspended-predecessor"])("keeps ordinary %s preparation independent of predecessor capability", async mode => {
+  it.each(["same-run", "suspended-predecessor"])("keeps ordinary %s preparation", async mode => {
     const { task } = provider();
     const identity = mode === "same-run" ? requirements.identity : { ...requirements.identity, runId: "next" };
     const owner = createPluginRunnerTaskOwner({ taskId: "task", task, projectIds: [], harness: "codex", projectAuthCheckVersion: 1,
@@ -108,28 +103,6 @@ describe("plugin native Runner ownership", () => {
       await vi.waitFor(() => expect(task.mock.calls.some(([op]) => op.kind === "submit")).toBe(true));
       await prepare(owner);
       expect(task.mock.calls.map(([op]) => op).filter(op => op.kind === "prepare").at(-1)).toMatchObject({ resumeFrom: "source-task" });
-    } finally { await registration.release("detach"); }
-  });
-  it("prepares and submits exact A, then prepares B without copying or reconciling A again", async () => {
-    const { task } = provider();
-    const owner = createPluginRunnerTaskOwner({ taskId: "task", task, projectIds: [], harness: "codex", projectAuthCheckVersion: 1, pollMs: 1,
-      authorityRunId: "next", codexSourceRecoveryVersion: 1, resumeFrom: "source-task", priorIdentity: requirements.identity,
-      accountIdentity: "selected-account" });
-    await expect(prepare(owner, { ...requirements, identity: { ...requirements.identity, runId: "foreign" } })).rejects.toThrow("source reconciliation unavailable");
-    await prepare(owner);
-    const registration = await owner.registration({} as never, "run");
-    try {
-      owner.launcher(launchSpec());
-      await vi.waitFor(() => expect(task.mock.calls.some(([op]) => op.kind === "submit")).toBe(true));
-      const initial = task.mock.calls.map(([op]) => op).filter(op => ["prepare", "submit"].includes(op.kind));
-      expect(initial).toEqual([expect.objectContaining({ kind: "prepare", resumeFrom: "source-task", requirements: expect.objectContaining({ identity: requirements.identity }) }),
-        expect.objectContaining({ kind: "submit", resumeFrom: "source-task", runner: expect.objectContaining({ runId: "run", turnId: "turn", itemId: "item" }) })]);
-      await prepare(owner);
-      expect(task.mock.calls.map(([op]) => op).filter(op => op.kind === "prepare").at(-1)).toMatchObject({ resumeFrom: "source-task" });
-      await prepare(owner, { ...requirements, identity: { ...requirements.identity, runId: "next", turnId: "next-turn", itemId: "next-item" } });
-      const attached = task.mock.calls.map(([op]) => op).filter(op => op.kind === "prepare").at(-1);
-      expect(attached).toMatchObject({ priorIdentity: requirements.identity, requirements: { identity: { runId: "next" } } });
-      expect(attached).not.toHaveProperty("recoveryPurpose"); expect(attached).not.toHaveProperty("resumeFrom");
     } finally { await registration.release("detach"); }
   });
   it.each(["finish", "rebind"])("does not send startup Stop after the context %s", mode => {
@@ -334,7 +307,7 @@ describe("plugin native Runner ownership", () => {
           provider: mode === "wrong-provider" ? "anthropic" : op.provider } : perform(op));
     const owner = createPluginRunnerTaskOwner({ taskId: "task", task, projectIds: [], harness: "codex",
       projectAuthCheckVersion: mode === "unsupported" ? undefined : 1,
-      credentialIdentity: "revision", accountIdentity: "account", credential: { type: "codex-auth-json", authJson: '{"OPENAI_API_KEY":"never-transfer"}' } });
+      credentialIdentity: "revision", accountIdentity: "account", credential: { type: "auth-file", provider: "codex", content: '{"OPENAI_API_KEY":"never-transfer"}' } });
     await expect(prepare(owner)).rejects.toThrow(mode === "unsupported" ? "validation unavailable" : "conflicts");
     expect(() => owner.launcher(launchSpec())).toThrow("requires preparation");
     expect(JSON.stringify(task.mock.calls)).not.toContain("never-transfer");
@@ -349,7 +322,7 @@ describe("plugin native Runner ownership", () => {
   it("collects refreshed credentials after process termination and before releasing task grants", async () => {
     const { task } = provider();
     const perform = task.getMockImplementation()!;
-    const credential = { type: "codex-auth-json" as const, authJson: '{"OPENAI_API_KEY":"fixture-key"}' };
+    const credential = { type: "auth-file" as const, provider: "codex" as const, content: '{"OPENAI_API_KEY":"fixture-key"}' };
     let copied = false;
     task.mockImplementation(async operation => {
       if (operation.kind === "credentials") {
@@ -373,7 +346,7 @@ describe("plugin native Runner ownership", () => {
   it("retains grants when the credential handoff fails", async () => {
     const { task } = provider();
     const perform = task.getMockImplementation()!;
-    task.mockImplementation(async op => op.kind === "credentials" ? { kind: "credentials", taskId: "task", credential: { type: "codex-auth-json", authJson: "{}" } } : perform(op));
+    task.mockImplementation(async op => op.kind === "credentials" ? { kind: "credentials", taskId: "task", credential: { type: "auth-file", provider: "codex", content: "{}" } } : perform(op));
     ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
     const owner = createPluginRunnerTaskOwner({ taskId: "task", projectAuthCheckVersion: 1, task, projectIds: [], harness: "codex", accountIdentity: "account", pollMs: 1,
       onCredentials: async () => { throw new Error("credential handoff failed"); } });
@@ -615,17 +588,11 @@ describe("plugin Runner release/resume facade", () => {
   it.each([
     ["the parked build", undefined],
     ["a relaunched build", { version: "0.4.1", digest: `sha256:${"b".repeat(64)}` }],
-  ])("clears the released Runner proof after a resume on %s, once Core saved a relaunched build", async (_label, runner) => {
+  ])("passes the provider's resume outcome through on %s", async (_label, runner) => {
     const task = vi.fn(async (): Promise<unknown> => ({ kind: "resume", taskId: "task", outcome: "resumed", ...(runner ? { runner } : {}) }));
-    const onResumed = vi.fn(async () => {});
-    const owner = createPluginRunnerTaskOwner({ ...input("codex"), task, onResumed, resumeRelaunchedRunnerVersion: 1 });
+    const owner = createPluginRunnerTaskOwner({ ...input("codex"), task, resumeRelaunchedRunnerVersion: 1 });
     const outcome = await owner.driver.releaseResume!.resume(requirements.identity, "transient-ticket");
-    if (runner) {
-      expect(outcome).toEqual({ outcome: "resumed", runner, settled: expect.any(Function) });
-      expect(onResumed).not.toHaveBeenCalled();
-      if (typeof outcome === "object") await outcome.settled?.();
-    } else expect(outcome).toBe("resumed");
-    expect(onResumed).toHaveBeenCalledExactlyOnceWith(requirements.identity);
+    expect(outcome).toEqual(runner ? { outcome: "resumed", runner } : "resumed");
   });
 
   it("resumes with the credential resolved for the rebound claimant run", async () => {
@@ -805,8 +772,6 @@ describe("plugin Runner relaunch as the claimant run", () => {
   const next = { ...source, runId: "next-run", turnId: "turn-next-run", itemId: "item-next-run" };
   const parked = { version: "0.4.0", digest: `sha256:${"c".repeat(64)}` };
   const build = { version: "0.4.1", digest: `sha256:${"b".repeat(64)}` };
-  const settledCut = { schema: "paperclip.runner.durable.state.v1", ...source, lifecycle: "ready", nextSourceSeq: 4, ackedSourceSeq: 3,
-    outbox: [], pendingTerminalDelivery: null, processedCommands: {} };
   const base = { taskId: "task", projectIds: ["00000000-0000-4000-8000-000000000001"], projectAuthCheckVersion: 1 as const, harness: "codex", warmTaskVersion: 1 as const, releaseResumeVersion: 1 as const,
     accountIdentity: "selected-account", credentialIdentity: "selected-credential" };
   const relaunchSpec = (): RunnerProcessLaunchSpec => {
@@ -814,14 +779,14 @@ describe("plugin Runner relaunch as the claimant run", () => {
     return { ...spec, nativeRunner: { ...spec.nativeRunner!, identity: next, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 } } };
   };
   async function relaunchOwner(resume: (operation: any) => unknown,
-    options: { resumeIdentityVersion?: 1; onResumed?: () => Promise<void>; fresh?: true } = { resumeIdentityVersion: 1 }) {
+    options: { resumeIdentityVersion?: 1; fresh?: true } = { resumeIdentityVersion: 1 }) {
     const { task } = provider();
     const perform = task.getMockImplementation()!;
     task.mockImplementation(async operation => operation.kind === "resume" ? resume(operation) : perform(operation));
     const close = vi.fn(async () => {});
     ingress.connect.mockReset().mockReturnValue({ ready: Promise.resolve(), quiesce: vi.fn(), close });
     const relaunchInput = { ...base, task, authorityRunId: next.runId, resumeRelaunchedRunnerVersion: 1 as const,
-      resumeIdentityVersion: options.resumeIdentityVersion, relaunch: { source, runner: parked }, onResumed: options.onResumed };
+      resumeIdentityVersion: options.resumeIdentityVersion, relaunch: { source, runner: parked } };
     const owner = createPluginRunnerTaskOwner(options.fresh ? relaunchInput : { ...base, task, adoptIdentity: source, authorityRunId: source.runId });
     if (!options.fresh) owner.rebind(relaunchInput);
     await prepare(owner, { ...requirements, identity: next });
@@ -831,10 +796,8 @@ describe("plugin Runner relaunch as the claimant run", () => {
   }
 
   it("starts the stopped Runner again as the claimant run and accepts the reported build", async () => {
-    const onResumed = vi.fn(async () => {});
     const { owner, task, authority, registration } = await relaunchOwner(
-      () => ({ kind: "resume", taskId: "task", outcome: "resumed", runner: build, archivedState: settledCut }),
-      { resumeIdentityVersion: 1, onResumed });
+      () => ({ kind: "resume", taskId: "task", outcome: "resumed", runner: build }));
     expect(owner.driver.relaunchReleasedRunner).toEqual(source);
     expect(owner.driver.adoptExistingRunner).toBeUndefined();
     expect(owner.relaunchMayHaveStarted()).toBe(false);
@@ -848,7 +811,6 @@ describe("plugin Runner relaunch as the claimant run", () => {
       }]);
       expect(task.mock.calls.some(([operation]) => operation.kind === "submit")).toBe(false);
       expect(authority.acceptRelaunchedRunner).toHaveBeenCalledExactlyOnceWith("synthetic-ticket", build, parked);
-      expect(onResumed).toHaveBeenCalledExactlyOnceWith(source);
       expect(ingress.connect).toHaveBeenCalledOnce();
       expect(owner.relaunchMayHaveStarted()).toBe(true);
       owner.rebind({ ...base, task, authorityRunId: "later-run", resumeRelaunchedRunnerVersion: 1, resumeIdentityVersion: 1,
@@ -859,7 +821,7 @@ describe("plugin Runner relaunch as the claimant run", () => {
 
   it("relaunches through a new owner, as after a Core restart, without submitting or adopting", async () => {
     const { owner, task, authority, registration } = await relaunchOwner(
-      () => ({ kind: "resume", taskId: "task", outcome: "resumed", runner: build, archivedState: settledCut }),
+      () => ({ kind: "resume", taskId: "task", outcome: "resumed", runner: build }),
       { resumeIdentityVersion: 1, fresh: true });
     expect(task.mock.calls.find(([operation]) => operation.kind === "prepare")?.[0]).toMatchObject({ priorIdentity: source });
     expect(owner.driver.relaunchReleasedRunner).toEqual(source);
@@ -885,7 +847,7 @@ describe("plugin Runner relaunch as the claimant run", () => {
     let attempts = 0;
     const { task, registration, owner } = await relaunchOwner(() => {
       if (attempts++ === 0) throw new Error("fixture resume reply lost");
-      return { kind: "resume", taskId: "task", outcome: "resumed", runner: build, archivedState: settledCut };
+      return { kind: "resume", taskId: "task", outcome: "resumed", runner: build };
     });
     owner.launcher(relaunchSpec());
     registration.activate();
@@ -897,21 +859,6 @@ describe("plugin Runner relaunch as the claimant run", () => {
     } finally { await registration.release("detach"); }
   });
 
-  it.each([
-    ["an unsettled cut", { ...settledCut, outbox: [{ sourceSeq: 4 }] }],
-    ["another source's cut", { ...settledCut, runId: "other-run" }],
-  ])("refuses %s before the Runner can connect", async (_label, archivedState) => {
-    const { authority, registration, owner } = await relaunchOwner(
-      () => ({ kind: "resume", taskId: "task", outcome: "resumed", runner: build, archivedState }));
-    owner.launcher(relaunchSpec());
-    registration.activate();
-    try {
-      await expect(registration.ready()).rejects.toThrow("native_runner_released_state_unsettled");
-      expect(authority.acceptRelaunchedRunner).not.toHaveBeenCalled();
-      expect(owner.relaunchMayHaveStarted()).toBe(true);
-      expect(ingress.connect).not.toHaveBeenCalled();
-    } finally { await registration.release("detach"); }
-  });
 
   it("reports an unavailable relaunch for ordinary recovery", async () => {
     const { registration, owner } = await relaunchOwner(() => ({ kind: "resume", taskId: "task", outcome: "unavailable" }));

@@ -5,7 +5,7 @@ import { environmentTaskOperationSchema, environmentTaskResultSchema, parseEnvir
 import type { RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
 import { RUNNER_PRP_PROTOCOL_MIN, RUNNER_PRP_PROTOCOL_MAX, runnerLaunchPreparationDigest, runnerLaunchRunDigest, type RunnerProcessHandle, type RunnerProcessLaunchSpec,
   type DurablePrpControlPlane, type RunnerExecutionDriver, type RunnerReleaseResumeOutcome, type RunnerLaunchPreparer, type DurableRecoveryIdentity, type PrpEvent,
-  isSettledReleasedRunnerCut } from "../../vendor/paperclip-runner/index.js";
+} from "../../vendor/paperclip-runner/index.js";
 import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
 import type { NativeExecutionContext } from "./native-execution-context.js";
 
@@ -41,7 +41,6 @@ export function createPluginRunnerTaskOwner(input: {
   priorIdentity?: DurableRecoveryIdentity;
   /** Current authenticated lease owner; the restored PRP identity may belong to its predecessor. */
   authorityRunId?: string;
-  codexSourceRecoveryVersion?: 1;
   credentialIdentity?: string;
   accountIdentity?: string;
   credential?: PluginEnvironmentTaskCredential;
@@ -60,8 +59,6 @@ export function createPluginRunnerTaskOwner(input: {
   launchDigestVersion?: 1;
   releasedSource?: DurableRecoveryIdentity;
   sessionHandoff?: boolean;
-  onResumed?: (identity: DurableRecoveryIdentity) => Promise<void>;
-  onRetired?: (identity: DurableRecoveryIdentity) => Promise<void>;
   githubBroker?: { url: string; token: string };
   githubCredentialBrokerVersion?: 1;
   configuredEnvironmentVersion?: 1;
@@ -149,10 +146,7 @@ export function createPluginRunnerTaskOwner(input: {
       return recovery;
     }
     const authorityRunId = input.authorityRunId ?? input.executionContext?.execution.binding.runId;
-    const sourceRecovery = !!authorityRunId && requirements.identity.runId !== authorityRunId;
-    if (sourceRecovery && (input.codexSourceRecoveryVersion !== 1 || !input.resumeFrom || !input.priorIdentity || !input.accountIdentity ||
-        input.harness !== "codex" || input.adoptIdentity || Object.entries(input.priorIdentity).some(([key, value]) =>
-          requirements.identity[key as keyof DurableRecoveryIdentity] !== value))) {
+    if (authorityRunId && requirements.identity.runId !== authorityRunId) {
       throw new Error("Plugin Runner source reconciliation unavailable");
     }
     if (input.githubBroker && input.githubCredentialBrokerVersion !== 1) {
@@ -163,7 +157,7 @@ export function createPluginRunnerTaskOwner(input: {
       ...(preparationDigest ? { preparationDigest, runDigest: runnerLaunchRunDigest(preparationDigest, requirements) } : {}),
       ...(input.githubBroker ? { githubBroker: input.githubBroker } : {}),
       projectIds: [...input.projectIds], ...(recovery ? { recovery } : {}),
-      ...(input.resumeFrom && (!authorityRunId || !launchIdentity || launchIdentity.runId === authorityRunId || sourceRecovery)
+      ...(input.resumeFrom && (!authorityRunId || !launchIdentity || launchIdentity.runId === authorityRunId)
         ? { resumeFrom: input.resumeFrom } : {}),
       ...(input.accountIdentity ? { accountIdentity: input.accountIdentity } : {}),
       ...(launched && preparedIdentity && requirements.identity.runId !== preparedIdentity.runId
@@ -262,11 +256,8 @@ export function createPluginRunnerTaskOwner(input: {
           retiredBeforeClaim = state?.kind === "status" && state.executionStopped === true && state.sessionStateAvailable === true;
           throw new Error("native_runner_reuse_unavailable");
         }
-        if (!result.archivedState || !result.runner || !isSettledReleasedRunnerCut(result.archivedState, source)) {
-          throw new Error("native_runner_released_state_unsettled");
-        }
+        if (!result.runner) throw new Error("native_runner_released_state_unsettled");
         authority.acceptRelaunchedRunner(native.ticket, result.runner, relaunch.runner);
-        await input.onResumed?.(source);
         markReady();
         return;
       }
@@ -429,8 +420,6 @@ export function createPluginRunnerTaskOwner(input: {
         if (submitted) {
           await call({ kind: "complete" });
           completed = true;
-          const identity = preparedIdentity ?? launchIdentity ?? input.priorIdentity;
-          if (identity) await input.onRetired?.(identity);
         }
       },
       // The Runner is about to exit (its close suspend completed), as on release.
@@ -469,16 +458,12 @@ export function createPluginRunnerTaskOwner(input: {
           if (activeOutbound === outbound) activeOutbound = null;
         },
         resume: async (identity: DurableRecoveryIdentity, ticket: string) => {
-          const outcome = await resume(identity, ticket);
-          if (typeof outcome === "object") return { ...outcome, settled: async () => { await input.onResumed?.(identity); } };
-          if (outcome === "resumed") await input.onResumed?.(identity);
-          return outcome;
+          return await resume(identity, ticket);
         },
       };
     },
     get authorityRunId() { return input.authorityRunId ?? input.executionContext?.execution.binding.runId; },
     get relaunchReleasedRunner() { return launched && input.resumeIdentityVersion === 1 ? input.relaunch?.source : undefined; },
-    get codexSourceRecoveryVersion() { return input.codexSourceRecoveryVersion; },
     prepareLaunch, authorizeRunnerAdoption, readRunnerState, runnerProcessLauncher: launcher,
     // The provider resolves the authorized retained task before each state operation.
     prepareExternalRunnerState: async () => {},
@@ -555,8 +540,6 @@ export function createPluginRunnerTaskOwner(input: {
       }
       await call({ kind: "complete" });
       completed = true;
-      const identity = preparedIdentity ?? launchIdentity ?? input.priorIdentity;
-      if (identity) await input.onRetired?.(identity);
     }
     return stoppedState?.executionStopped === true && completed && !detached;
   };
