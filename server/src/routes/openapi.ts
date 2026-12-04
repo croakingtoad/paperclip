@@ -4344,6 +4344,16 @@ registry.registerPath({
 
 registry.registerPath({
   method: "get",
+  path: "/api/companies/{companyId}/adapters/opencode_local/gateway-providers",
+  tags: ["adapters"],
+  summary: "List OpenCode inference gateways",
+  description: "Lists the inference gateways configured on this instance for OpenCode agents (PAPERCLIP_OPENCODE_PROVIDERS). Only board users who can manage agents in the company may read it.",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "get",
   path: "/api/companies/{companyId}/adapters/{type}/detect-model",
   tags: ["adapters"],
   summary: "Detect active model for an adapter",

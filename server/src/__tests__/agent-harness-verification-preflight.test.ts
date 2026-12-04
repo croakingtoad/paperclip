@@ -97,7 +97,10 @@ describePostgres("saved harness account preflight", () => {
   });
 
   it("rejects incompatible model routing before allocating a target", async () => {
-    await db.update(agents).set({ adapterConfig: { model: "openai/gpt-5" } }).where(eq(agents.id, agent.id));
+    // OpenCode accepts any model on an OpenRouter account in the fork (gateway billing, LOC-657),
+    // so exercise the routing check with Pi, which still requires the provider prefix.
+    await db.update(agents).set({ adapterType: "pi_local", adapterConfig: { model: "openai/gpt-5" } })
+      .where(eq(agents.id, agent.id));
     await expect(verify()).rejects.toThrow("Select an AI connection compatible with this harness and model");
     expect(allocate).not.toHaveBeenCalled();
   });
