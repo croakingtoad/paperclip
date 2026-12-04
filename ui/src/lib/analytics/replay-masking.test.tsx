@@ -615,11 +615,18 @@ describe("session replay text masking", () => {
   });
 
   it("filters incompatible OpenRouter models and masks account labels in AiConnectionPicker", () => {
-    document.body.innerHTML = renderToStaticMarkup(<AiConnectionPicker
-      adapterType="opencode_local" model="zai/glm-5" requirement={{ companyId: "company", provider: "openrouter" }}
+    const routerPicker = (adapterType: string) => renderToStaticMarkup(<AiConnectionPicker
+      adapterType={adapterType} model="zai/glm-5" requirement={{ companyId: "company", provider: "openrouter" }}
       connections={[{ id: "router", grantId: "grant", companyId: "company", provider: "openrouter", method: "api_key",
         name: "Shared router", ownership: "shared", status: "connected" }]}
       currentUserId="user" agentId="agent" agentName="Nova" onChange={vi.fn()} onConnect={vi.fn()} />);
+    // OpenCode keeps OpenRouter accounts for unprefixed gateway models in the fork (billing only, LOC-657).
+    document.body.innerHTML = routerPicker("opencode_local");
+    expect(document.body.textContent).toContain("Shared router");
+    expect(document.querySelector<HTMLButtonElement>('[aria-label="Responsible user’s connection"]')!.disabled).toBe(false);
+    expect(document.body.textContent).not.toContain("Incompatible with this harness and model");
+    // Pi still requires the provider prefix, so the incompatible account stays filtered out.
+    document.body.innerHTML = routerPicker("pi_local");
     expect(document.body.textContent).not.toContain("Shared router");
     expect(document.querySelector<HTMLButtonElement>('[aria-label="Responsible user’s connection"]')!.disabled).toBe(true);
     expect(document.body.textContent).toContain("Incompatible with this harness and model");
