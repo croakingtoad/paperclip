@@ -9,7 +9,8 @@ import {
   buildSkillMentionHref,
   instanceExperimentalSettingsSchema,
 } from "@paperclipai/shared";
-import { parseRunnerGoalCommand, TaskChatComposer } from "./TaskChatComposer";
+import { parsePlanCommand, parseRunnerGoalCommand, TaskChatComposer } from "./TaskChatComposer";
+import { parseSwarmCommand, planSubmission, swarmRunSettingsRefusal } from "./composer-commands";
 import { ComposerAddMenu } from "./ComposerAddMenu";
 import { QuestionForm } from "./QuestionForm";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -17,7 +18,9 @@ import type { Agent, HeartbeatRun, IssueWorkMode } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
+import { ThemeProvider } from "@/context/ThemeContext";
 import { DRAFT_DEBOUNCE_MS } from "../../lib/composer-draft";
+import { getRecentAssigneeSelectionIds, trackRecentAssignee, trackRecentAssigneeUser } from "../../lib/recent-assignees";
 import {
   loadDraftAttachments,
   loadDraftSubmission,
@@ -25,6 +28,7 @@ import {
   saveDraftSubmission,
 } from "../../lib/composer-draft";
 import { CommentSubmissionUnknownError } from "../../lib/comment-submit-result";
+import { ApiError } from "../../api/api-error";
 import { queryKeys } from "../../lib/queryKeys";
 import { useAccountBoundMutation } from "../../hooks/useAccountBoundMutation";
 import { waitForStoppedRuns } from "../../lib/wait-for-stopped-runs";
@@ -86,7 +90,7 @@ vi.mock("@mdxeditor/editor", async () => {
       () => ({
         setMarkdown: (value: string) => {
           contentRef.current = value;
-          if (editableRef.current) editableRef.current.textContent = value;
+          if (editableRef.current) editableRef.current.textContent = value.replace(/(?:&#x20;)+$/, (suffix) => " ".repeat(suffix.length / 6));
         },
         insertMarkdown: (value: string) => {
           const next = contentRef.current
@@ -214,7 +218,7 @@ afterEach(() => {
 });
 
 function render(ui: ReactElement) {
-  flushSync(() => root!.render(ui));
+  flushSync(() => root!.render(<ThemeProvider>{ui}</ThemeProvider>));
 }
 
 async function flushAsync() {
@@ -310,6 +314,65 @@ function renderComposer(props: ComponentProps<typeof TaskChatComposer>) {
 }
 
 describe("TaskChatComposer", () => {
+  describe("plain HTTP without randomUUID", () => {
+    beforeEach(() => {
+      vi.stubGlobal("crypto", { getRandomValues: crypto.getRandomValues.bind(crypto) });
+    });
+    afterEach(() => vi.unstubAllGlobals());
+
+    it.each([false, true])("sends repeated messages with distinct receipts (conversation=%s)", async (conversationMode) => {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({ onAdd, conversationMode, workMode: "standard", draftKey: "http-repeated" });
+      for (let turn = 0; turn < 5; turn++) {
+        typeText(`Message ${turn}`);
+        if (turn % 2) pressKey("Enter", { metaKey: true });
+        else flushSync(() => sendButton().click());
+        await flushAsync();
+        expect(onAdd).toHaveBeenCalledTimes(turn + 1);
+        expect(onAdd.mock.calls[turn][0]).toBe(`Message ${turn}`);
+        expect(onAdd.mock.calls[turn][4]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+        expect(editable().textContent).toBe("");
+        expect(loadDraftSubmission("http-repeated")).toBeNull();
+      }
+      expect(new Set(onAdd.mock.calls.map(call => call[4])).size).toBe(5);
+    });
+
+    it("keeps the request identity and next draft after a lost receipt", async () => {
+      let rejectSend!: (error: Error) => void;
+      const onAdd = vi.fn()
+        .mockReturnValueOnce(new Promise<void>((_, reject) => { rejectSend = reject; }))
+        .mockResolvedValue(undefined);
+      renderComposer({ onAdd, workMode: "standard", draftKey: "http-retry" });
+      typeText("Keep this request");
+      await act(async () => sendButton().click());
+      expect(onAdd).toHaveBeenCalledOnce();
+      const attemptId = onAdd.mock.calls[0][4];
+      expect(loadDraftSubmission("http-retry")?.attemptId).toBe(attemptId);
+      typeText("Next draft");
+      await act(async () => rejectSend(new CommentSubmissionUnknownError()));
+      const resend = Array.from(container.querySelectorAll("button")).find(button => button.textContent === "Resend now")!;
+      await act(async () => resend.click());
+      expect(onAdd).toHaveBeenNthCalledWith(2, "Keep this request", undefined, undefined, undefined, attemptId);
+      expect(editable().textContent).toBe("Next draft");
+      expect(loadDraftSubmission("http-retry")).toBeNull();
+    });
+
+    it("uploads an image and submits its receipt on plain HTTP", async () => {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      const attachmentId = "cdd72566-48f4-4996-8899-285101990a30";
+      const contentPath = `/api/attachments/${attachmentId}/content`;
+      const onAttachImage = vi.fn().mockResolvedValue({ id: attachmentId, contentPath });
+      renderComposer({ onAdd, onAttachImage, workMode: "standard" });
+      typeText("Inspect this image");
+      pasteFiles([new File(["synthetic image"], "sample.png", { type: "image/png" })]);
+      await flushAsync();
+      expect(onAttachImage).toHaveBeenCalledOnce();
+      expect(sendButton().disabled).toBe(false);
+      await act(async () => sendButton().click());
+      expect(onAdd).toHaveBeenCalledWith(`Inspect this image\n\n![sample.png](${contentPath})`, undefined, undefined, [attachmentId], expect.any(String));
+    });
+  });
+
   it("stages creation images above the editor without changing the text", async () => {
     const creation = {
       value: "Before the screenshot",
@@ -1941,6 +2004,234 @@ describe("TaskChatComposer", () => {
     expect(editable().textContent).toBe(`[/deploy](${SLASH_HREF}) `);
   });
 
+  describe("/swarm command", () => {
+    it("matches only the user's leading /swarm token, through the shared rule", () => {
+      expect(parseSwarmCommand(" /swarm two helpers write a.txt and b.txt ")).toEqual({ request: "two helpers write a.txt and b.txt" });
+      expect(parseSwarmCommand("[/sw](</swarm write a.txt>)")).toEqual({ request: "write a.txt" });
+      expect(parseSwarmCommand("/swarm")).toEqual({ request: "" });
+      expect(parseSwarmCommand("Please /swarm this")).toBeNull();
+      expect(parseSwarmCommand("> /swarm from a pasted email")).toBeNull();
+      expect(parseSwarmCommand("```\n/swarm\n```")).toBeNull();
+      expect(parseSwarmCommand("/swarms")).toBeNull();
+      expect(parseSwarmCommand("/Swarm do it")).toBeNull();
+    });
+
+    it("sends the request as a structured swarm request, without the command text", async () => {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({ onAdd, workMode: "standard", onWorkModeChange: vi.fn() });
+      typeText("/swarm two helpers write a.txt and b.txt");
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(onAdd).toHaveBeenCalledWith("two helpers write a.txt and b.txt", undefined, undefined, undefined, expect.any(String), undefined, "swarm");
+    });
+
+    it.each([
+      ["an Antigravity assignee with swarm on", "antigravity", true, true, "standard", "/swarm write a.txt"],
+      ["swarm turned off", "antigravity", false, false, "standard", "/swarm write a.txt"],
+      ["another kind of agent", "claude", true, false, "standard", "/swarm write a.txt"],
+      ["a bare /swarm with no request", "antigravity", true, false, "standard", "/swarm"],
+      ["a task in Plan mode", "antigravity", true, false, "planning", "/swarm write a.txt"],
+      ["a task in Ask mode", "antigravity", true, false, "ask", "/swarm write a.txt"],
+    ] as const)("hints that /swarm starts a swarm only for %s", (_case, acpxAgent, enabled, hinted, workMode, text) => {
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+      client.setQueryData(queryKeys.instance.experimentalSettings, { enableAntigravitySwarm: enabled });
+      const agent = { id: "agent-1", name: "Gemma", adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent } } as unknown as Agent;
+      render(<QueryClientProvider client={client}>
+        <TaskChatComposer onAdd={vi.fn()} workMode={workMode} currentAssigneeValue="agent:agent-1" modelAgents={new Map([["agent-1", agent]])} />
+      </QueryClientProvider>);
+      const hint = () => container.querySelector('[data-testid="task-chat-swarm-hint"]');
+      typeText("write a.txt");
+      expect(hint()).toBeNull();
+      typeText(text);
+      expect(Boolean(hint())).toBe(hinted);
+    });
+
+    it("asks for a request instead of sending a bare /swarm", async () => {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({ onAdd, workMode: "standard", onWorkModeChange: vi.fn() });
+      typeText("/swarm");
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(onAdd).not.toHaveBeenCalled();
+      expect(container.textContent).toContain("Write what the swarm should do after /swarm.");
+    });
+
+    it("refuses a /swarm request longer than a swarm accepts before sending it", async () => {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({ onAdd, workMode: "standard", onWorkModeChange: vi.fn() });
+      typeText(`/swarm ${"x".repeat(16_001)}`);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(onAdd).not.toHaveBeenCalled();
+      expect(container.textContent).toContain("This swarm request is too long. Keep what follows /swarm under 16,000 characters.");
+    });
+
+    it("resends a /swarm request with the same request id after a lost receipt and a reload", async () => {
+      let rejectSend!: (error: Error) => void;
+      const onAdd = vi.fn().mockReturnValueOnce(new Promise<void>((_, reject) => { rejectSend = reject; })).mockResolvedValue(undefined);
+      renderComposer({ onAdd, workMode: "standard", onWorkModeChange: vi.fn(), draftKey: "swarm-retry" });
+      typeText("/swarm write a.txt");
+      await act(async () => sendButton().click());
+      const attemptId = onAdd.mock.calls[0][4];
+      await act(async () => rejectSend(new CommentSubmissionUnknownError()));
+      expect(loadDraftSubmission("swarm-retry")?.request).toMatchObject({ body: "write a.txt", nativeCommand: "swarm" });
+      renderComposer({ onAdd, workMode: "standard", onWorkModeChange: vi.fn(), draftKey: "swarm-retry" });
+      await flushAsync();
+      const resend = Array.from(container.querySelectorAll("button")).find(button => button.textContent === "Resend now")!;
+      await act(async () => resend.click());
+      expect(onAdd).toHaveBeenNthCalledWith(2, "write a.txt", undefined, undefined, undefined, attemptId, undefined, "swarm");
+    });
+
+    it("refuses /swarm in the new-task composer instead of creating an ordinary task", async () => {
+      const creation = { value: "/swarm write a.txt", onChange: vi.fn(), onSubmit: vi.fn().mockResolvedValue(undefined), submitLabel: "Create",
+        onSelectFiles: vi.fn(), runSettings: null, onRunSettingsChange: vi.fn() };
+      render(<TaskChatComposer creation={creation} workMode="standard" onWorkModeChange={vi.fn()} />);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(creation.onSubmit).not.toHaveBeenCalled();
+      expect(container.textContent).toContain("Create the task first, then send /swarm in a comment on it.");
+    });
+
+    it("refuses /swarm with a different model or effort chosen for the message", async () => {
+      const creation = { value: "", onChange: vi.fn(), onSubmit: vi.fn(), submitLabel: "Create", onSelectFiles: vi.fn(),
+        runSettings: { model: "gemini-4-argon-medium", effort: null, fast: false }, onRunSettingsChange: vi.fn() };
+      expect(swarmRunSettingsRefusal(creation.runSettings)).toBe("Swarm uses the agent's configured model. Clear the model and effort choices for this message, then send /swarm.");
+      expect(swarmRunSettingsRefusal(null)).toBeNull();
+      expect(swarmRunSettingsRefusal({ model: null, effort: null, fast: false })).toBeNull();
+    });
+
+    it("leaves a /swarm inside the message as ordinary text", async () => {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({ onAdd, workMode: "standard", onWorkModeChange: vi.fn() });
+      typeText("Please /swarm this");
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(onAdd).toHaveBeenCalledWith("Please /swarm this", undefined, undefined, undefined, expect.any(String));
+    });
+  });
+
+  describe("/plan command", () => {
+    it("matches only the user's leading /plan token", () => {
+      expect(parsePlanCommand(" /plan Add a greeting file ")).toEqual({ matched: true, request: "Add a greeting file" });
+      expect(parsePlanCommand("/plan")).toEqual({ matched: true, request: "" });
+      expect(parsePlanCommand("/plan\n\nLine one\nLine two")).toEqual({ matched: true, request: "Line one\nLine two" });
+      expect(parsePlanCommand("[/pl](</plan Add a greeting file>)")).toEqual({ matched: true, request: "Add a greeting file" });
+      // A /plan anywhere else is ordinary text, including quoted or pasted content.
+      expect(parsePlanCommand("Please /plan this first")).toEqual({ matched: false });
+      expect(parsePlanCommand("> /plan from a pasted email")).toEqual({ matched: false });
+      expect(parsePlanCommand("```\n/plan\n```")).toEqual({ matched: false });
+      expect(parsePlanCommand("\\/plan ordinary text")).toEqual({ matched: false });
+      expect(parsePlanCommand("/planning notes")).toEqual({ matched: false });
+    });
+
+    it("sends the request in Plan mode without the command", async () => {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      const onWorkModeChange = vi.fn().mockResolvedValue(undefined);
+      renderComposer({ onAdd, workMode: "standard", onWorkModeChange });
+      typeText("/plan Add a greeting file");
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(onWorkModeChange).toHaveBeenCalledWith("planning");
+      expect(onAdd).toHaveBeenCalledWith("Add a greeting file", undefined, undefined, undefined, expect.any(String));
+      expect(onWorkModeChange.mock.invocationCallOrder[0]).toBeLessThan(onAdd.mock.invocationCallOrder[0]!);
+    });
+
+    it("switches to Plan mode without sending when no request follows", async () => {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({ onAdd, workMode: "standard", onWorkModeChange: vi.fn() });
+      typeText("/plan");
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(onAdd).not.toHaveBeenCalled();
+      expect(container.querySelector('[data-testid="task-chat-composer-mode"]')?.getAttribute("data-pending-work-mode")).toBe("planning");
+      expect(editable().textContent).toBe("");
+    });
+
+    it("leaves a /plan inside the message as ordinary text", async () => {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      const onWorkModeChange = vi.fn().mockResolvedValue(undefined);
+      renderComposer({ onAdd, workMode: "standard", onWorkModeChange });
+      typeText("Please /plan this first");
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(onWorkModeChange).not.toHaveBeenCalled();
+      expect(onAdd).toHaveBeenCalledWith("Please /plan this first", undefined, undefined, undefined, expect.any(String));
+    });
+
+    it("offers Plan in the slash menu, except while editing a queued message", async () => {
+      const planOffered = () => Array.from(document.body.querySelectorAll<HTMLButtonElement>(
+        '[data-testid="mention-autocomplete-menu"] button[type="button"]')).some(node => node.textContent?.includes("/plan"));
+      render(<TaskChatComposer onAdd={vi.fn()} workMode="standard" onWorkModeChange={vi.fn()} />);
+      typeText("/pl");
+      await placeCaretAtEnd();
+      expect(planOffered()).toBe(true);
+      render(<TaskChatComposer workMode="standard" onAdd={vi.fn()} onWorkModeChange={vi.fn()}
+        queuedEdit={{ commentId: "queued", body: "" }} onSaveQueuedEdit={vi.fn()} />);
+      typeText("/pl");
+      await placeCaretAtEnd();
+      expect(planOffered()).toBe(false);
+    });
+
+    it("decides a bare /plan the same way for both submit paths", () => {
+      expect(planSubmission("/plan", false)).toEqual({ kind: "switch_mode" });
+      expect(planSubmission("/plan", true)).toEqual({ kind: "send", text: "" });
+      expect(planSubmission("/plan Ship it", false)).toEqual({ kind: "send", text: "Ship it" });
+      expect(planSubmission("Ship it /plan", true)).toEqual({ kind: "none" });
+    });
+
+    it("sends a bare /plan with an attachment as the request in Plan mode", async () => {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      const onWorkModeChange = vi.fn().mockResolvedValue(undefined);
+      const id = "9af8228f-0be7-45ae-a104-6fbe0af6f1d3";
+      const onAttachImage = vi.fn().mockResolvedValue({ id, contentPath: `/api/attachments/${id}/content`, originalFilename: "spec.txt" });
+      renderComposer({ onAdd, workMode: "standard", onWorkModeChange, onAttachImage });
+      typeText("/plan");
+      pasteFiles([new File(["spec"], "spec.txt", { type: "text/plain" })]);
+      await flushAsync();
+      flushSync(() => sendButton().click());
+      await flushAsync();
+      expect(onWorkModeChange).toHaveBeenCalledWith("planning");
+      expect(onAdd).toHaveBeenCalledOnce();
+      expect(onAdd.mock.calls[0]?.[0]).not.toContain("/plan");
+      expect(onAdd.mock.calls[0]?.[3]).toEqual([id]);
+    });
+
+    it("creates a task from a bare /plan with an image only when the task may have no text", async () => {
+      const image = new File(["png"], "screen.png", { type: "image/png" });
+      const creation = { value: "/plan", onChange: vi.fn(), onSubmit: vi.fn().mockResolvedValue(undefined), submitLabel: "Create",
+        onSelectFiles: vi.fn(), runSettings: null, onRunSettingsChange: vi.fn(), images: [{ id: "screen", name: image.name, file: image }] };
+      render(<TaskChatComposer creation={{ ...creation, canSubmitWithoutBody: true }} workMode="standard" onWorkModeChange={vi.fn()} />);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(creation.onSubmit).toHaveBeenCalledWith("", "planning", null);
+      const onWorkModeChange = vi.fn();
+      const bare = { ...creation, onSubmit: vi.fn() };
+      render(<TaskChatComposer creation={bare} workMode="standard" onWorkModeChange={onWorkModeChange} />);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(bare.onSubmit).not.toHaveBeenCalled();
+      expect(onWorkModeChange).toHaveBeenCalledWith("planning");
+    });
+
+    it("keeps /plan as text in a composer that has no Plan mode", async () => {
+      const creation = { value: "/plan Add a greeting file", onChange: vi.fn(), onSubmit: vi.fn().mockResolvedValue(undefined),
+        submitLabel: "Start", onSelectFiles: vi.fn(), runSettings: null, onRunSettingsChange: vi.fn() };
+      render(<TaskChatComposer creation={creation} workMode="standard" />);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(creation.onSubmit).toHaveBeenCalledWith("/plan Add a greeting file", "standard", null);
+    });
+
+    it("creates a new task in Plan mode", async () => {
+      const creation = { value: "/plan Add a greeting file", onChange: vi.fn(), onSubmit: vi.fn().mockResolvedValue(undefined),
+        submitLabel: "Create", onSelectFiles: vi.fn(), runSettings: null, onRunSettingsChange: vi.fn() };
+      render(<TaskChatComposer creation={creation} workMode="standard" onWorkModeChange={vi.fn()} />);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(creation.onSubmit).toHaveBeenCalledWith("Add a greeting file", "planning", null);
+    });
+  });
+
   describe("/goal action commands", () => {
     const capability = {
       availability: "available" as const,
@@ -2214,6 +2505,97 @@ describe("TaskChatComposer", () => {
     await flushAsync();
     flushSync(() => root!.render(view("agent:a1")));
     expect(trigger().textContent).toContain("Me");
+  });
+
+  it.each(["reply", "creation"])("keeps recent assignees first on a large roster in %s mode", async (mode) => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const companyId = "company-1";
+    trackRecentAssigneeUser("older", companyId);
+    trackRecentAssignee("alpha", companyId);
+    trackRecentAssigneeUser("sam", companyId);
+    trackRecentAssignee("beta", companyId);
+    trackRecentAssignee("gamma", companyId);
+    trackRecentAssigneeUser("me", companyId);
+    trackRecentAssignee("removed", companyId);
+    trackRecentAssigneeUser("lee", "company-2");
+
+    const otherAgents = Array.from({ length: 200 }, (_, index) => ({ id: `agent:team-${index}`, label: `Team agent ${index}` }));
+    const otherPeople = Array.from({ length: 60 }, (_, index) => ({ id: `user:team-${index}`, label: `Team member ${index}` }));
+    const roster = [
+      { id: "user:me", label: "Me" },
+      { id: "user:lee", label: "Lee" },
+      { id: "user:older", label: "Pat" },
+      { id: "user:sam", label: "Sam" },
+      { id: "agent:alpha", label: "Alpha" },
+      { id: "agent:beta", label: "Beta" },
+      { id: "agent:delta", label: "Delta" },
+      { id: "agent:gamma", label: "Gamma" },
+      ...otherPeople,
+      ...otherAgents,
+    ];
+    const readBudget = 20 * roster.length;
+    let idReads = 0;
+    const options = roster.map(({ id, label }) => ({
+      label,
+      get id() {
+        if (++idReads > readBudget) throw new Error("Assignee picker exceeded its linear roster read budget");
+        return id;
+      },
+    }));
+    const creation = mode === "creation" ? {
+      value: "", onChange: vi.fn(), onSubmit: vi.fn(), submitLabel: "Create task",
+      onSelectFiles: vi.fn(), runSettings: null, onRunSettingsChange: vi.fn(),
+    } : undefined;
+    const modelAgents = new Map<string, Agent>();
+    function Composer() {
+      const [assignee, setAssignee] = useState("agent:delta");
+      return <TaskChatComposer onAdd={vi.fn()} workMode="standard" enableReassign companyId={companyId}
+        creation={creation} currentAssigneeValue={assignee} reassignOptions={options} modelAgents={modelAgents}
+        onPendingAssigneeChange={creation ? (value) => setAssignee(value ?? "") : undefined} />;
+    }
+    try {
+      render(<QueryClientProvider client={client}><Composer /></QueryClientProvider>);
+      const trigger = container.querySelector<HTMLButtonElement>('[aria-label="Select assignee"]')!;
+      const rows = () => Array.from(document.querySelectorAll<HTMLButtonElement>('[aria-label="Assignees"] [role="option"]'));
+      const order = () => rows().map((row) => row.querySelector<HTMLElement>("[data-assignee-identity]")?.dataset.assigneeIdentity ?? row.textContent);
+
+      idReads = 0;
+      await act(async () => trigger.click());
+      expect(order()).toEqual([
+        "user:me", "agent:gamma", "agent:beta", "user:sam", "agent:alpha", "agent:delta",
+        ...otherAgents.map(({ id }) => id), "user:lee", "user:older", ...otherPeople.map(({ id }) => id), "No assignee",
+      ]);
+
+      idReads = 0;
+      const current = rows().find((row) => row.getAttribute("aria-selected") === "true")!;
+      await act(async () => current.click());
+      expect(getRecentAssigneeSelectionIds(companyId)[0]).toBe("agent:delta");
+      if (creation) expect(creation.onRunSettingsChange).not.toHaveBeenCalled();
+
+      idReads = 0;
+      await act(async () => trigger.click());
+      expect(order()[0]).toBe("agent:delta");
+
+      idReads = 0;
+      const search = document.querySelector<HTMLInputElement>('[aria-label="Search assignees"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "Lee");
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(order()).toEqual(["user:lee"]);
+
+      idReads = 0;
+      await act(async () => rows()[0]!.click());
+      expect(getRecentAssigneeSelectionIds(companyId)[0]).toBe("user:lee");
+      idReads = 0;
+      await act(async () => trigger.click());
+      expect(order().slice(0, 6)).toEqual(["user:lee", "agent:delta", "user:me", "agent:gamma", "agent:beta", "agent:alpha"]);
+    } finally {
+      render(<></>);
+      client.clear();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("shows human avatars in assignee options and after selection", async () => {
@@ -2626,6 +3008,37 @@ describe("TaskChatComposer", () => {
         expect(editable().textContent).toBe("Keep this replacement text");
         expect(container.textContent).toContain("Editing queued message");
       });
+    });
+
+    it("shows why a concurrent queue change rejected the save and keeps the edit", async () => {
+      const onSave = vi.fn().mockRejectedValue(new ApiError(
+        "The queued messages changed in another session",
+        409,
+        { error: "The queued messages changed in another session", details: { code: "queued_comment_revision_conflict" } },
+      ));
+      render(<Harness onSave={onSave} />);
+      await flushAsync();
+      typeText("Make the website blue");
+
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+
+      await vi.waitFor(() => {
+        const alert = container.querySelector('[data-testid="task-chat-queued-edit-error"]');
+        expect(alert?.getAttribute("role")).toBe("alert");
+        expect(alert?.textContent).toBe(
+          "The queue changed in another session. Your edit is still here; save again to apply it to the latest queue.",
+        );
+        expect(editable().textContent).toBe("Make the website blue");
+        expect(container.textContent).toContain("Editing queued message");
+      });
+
+      onSave.mockResolvedValueOnce(undefined);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      await flushAsync();
+      expect(onSave).toHaveBeenLastCalledWith("queued-1", "Make the website blue");
+      expect(container.querySelector('[data-testid="task-chat-queued-edit-error"]')).toBeNull();
     });
 
     it("offers a stale edit as a new queued message and preserves its Markdown source", async () => {
